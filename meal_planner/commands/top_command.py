@@ -19,7 +19,7 @@ from meal_planner.utils.time_utils import MEAL_NAMES
 
 
 _USAGE = ("Usage: top <nutrient> [N] [--history DAYS | start [end]] "
-          "[--meal NAME] [--match EXPR] [--by section|day] [--stage]")
+          "[--meal NAME] [--match EXPR] [--by section|day|grid] [--stage]")
 
 _ITEM_WIDTH = 50  # max characters of item description per row
 
@@ -45,6 +45,7 @@ class TopCommand(Command):
         "  top cal --meal lunch\n"
         "  top sugar --by section\n"
         "  top prot 1 --meal breakfast --history 30 --by day --match \"mt. bfast\"\n"
+        "  top prot --meal breakfast --history 30 --by grid --match \"mt. bfast\"\n"
         "\n"
         "For per-day rankings as a CSV, see 'export --top'."
     )
@@ -67,6 +68,10 @@ class TopCommand(Command):
         "  --by section   Group items by master section instead of per code\n"
         "  --by day       One block per calendar day, in date order, with the\n"
         "                 day's top N items and a summary at the end\n"
+        "  --by grid      Rotation grid: one row per day, one column per item,\n"
+        "                 X where the item was eaten (all matching items unless\n"
+        "                 N is given); headers drop a shared code prefix\n"
+        "                 (MT.20 -> 20); legend and per-column counts below\n"
         "  --stage        Add the output to the staging buffer (re-running the\n"
         "                 same query replaces the staged copy)\n"
         "\n"
@@ -89,6 +94,7 @@ class TopCommand(Command):
         "  top carbs --by section\n"
         "  top prot 3 --meal breakfast --history 7 --by day\n"
         "  top prot 1 --meal breakfast --history 30 --by day --match \"mt. bfast\"\n"
+        "  top prot --meal breakfast --history 30 --by grid --match \"mt. bfast\"\n"
         "  top prot --match \"chicken or turkey\" --history 60 --stage"
     )
 
@@ -143,8 +149,8 @@ class TopCommand(Command):
                 i += 2
                 continue
             if low == "--by":
-                if i + 1 >= len(tokens) or tokens[i + 1].lower() not in ("section", "day"):
-                    print("\nError: --by supports 'section' or 'day'\n")
+                if i + 1 >= len(tokens) or tokens[i + 1].lower() not in ("section", "day", "grid"):
+                    print("\nError: --by supports 'section', 'day' or 'grid'\n")
                     return
                 by_mode = tokens[i + 1].lower()
                 i += 2
@@ -184,7 +190,7 @@ class TopCommand(Command):
             end_date = str(date_type.today())
             range_key = f"h{lookback}"
 
-        if limit is None:
+        if limit is None and by_mode != "grid":   # grid: None = every item
             limit = 1 if by_mode == "day" else 10
 
         log_df = self.ctx.log.get_date_range(start_date, end_date)
@@ -196,17 +202,23 @@ class TopCommand(Command):
         item_filter = matcher.matches if matcher else None
         builder = ReportBuilder(self.ctx.master, self.ctx.report_columns)
 
-        if by_mode == "day":
+        if by_mode in ("day", "grid"):
             # In --history mode, today is normally still in pending (not the
             # log); drop a trailing unlogged today rather than show it empty.
             if not date_tokens:
                 logged = {str(d)[:10] for d in log_df[self.ctx.log.cols.date]}
                 if end_date not in logged:
                     end_date = str(date_type.today() - timedelta(days=1))
-            lines = self._by_day_lines(
-                builder, log_df, nutrient, limit, start_date, end_date,
-                meal, match_expr, item_filter,
-            )
+            if by_mode == "day":
+                lines = self._by_day_lines(
+                    builder, log_df, nutrient, limit, start_date, end_date,
+                    meal, match_expr, item_filter,
+                )
+            else:
+                lines = self._grid_lines(
+                    builder, log_df, nutrient, limit, start_date, end_date,
+                    meal, match_expr, item_filter,
+                )
         else:
             lines = self._period_lines(
                 builder, log_df, nutrient, limit, start_date, end_date,
@@ -365,6 +377,82 @@ class TopCommand(Command):
                 out.append(f"  {empty_text[status]:<24} {status_counts[status]:>3}")
         return out
 
+    # ------------------------------------------------------------------
+    # --by grid
+    # ------------------------------------------------------------------
+
+    def _grid_lines(self, builder, log_df, nutrient, limit, start_date, end_date,
+                    meal, match_expr, item_filter) -> Optional[List[str]]:
+        if end_date < start_date:
+            print(f"\nNo days to show between {start_date} and {end_date}.\n")
+            return None
+
+        days = daily_rankings(
+            builder, log_df, self.ctx.log.cols.date, self.ctx.log.cols.codes,
+            nutrient, start_date, end_date, meal, item_filter,
+        )
+
+        # Items eaten each day (top N by nutrient if N given, else all ranked)
+        eaten: Dict[str, set] = {}
+        options: Dict[str, str] = {}
+        counts: Dict[str, int] = {}
+        for day in days:
+            picked = day.items if limit is None else day.items[:limit]
+            eaten[day.date] = {i.code for i in picked}
+            for item in picked:
+                options.setdefault(item.code, item.option)
+                counts[item.code] = counts.get(item.code, 0) + 1
+
+        if not counts:
+            scope = f" in {meal.lower()}" if meal else ""
+            matching = f" matching '{match_expr}'" if match_expr else ""
+            print(f"\nNo food items{matching} found{scope} between {start_date} and {end_date}.\n")
+            return None
+
+        codes = sorted(counts, key=_natural_key)
+        headers = _grid_headers(codes)
+        widths = [max(len(h), len(str(counts[c]))) for c, h in zip(codes, headers)]
+
+        scope = f", {meal}" if meal else ""
+        which = "all items" if limit is None else f"top {limit} by {nutrient}"
+        out = [f"=== Rotation grid, {which} per day "
+               f"({start_date} to {end_date}{scope}) ==="]
+        if match_expr:
+            out.append(f"Match: {match_expr}")
+        out.append("")
+
+        def row(label, cells):
+            return f"{label:<10}  " + "  ".join(f"{c:^{w}}" for c, w in zip(cells, widths)).rstrip()
+
+        out.append(row("Date", headers))
+        for day in days:
+            present = eaten.get(day.date, set())
+            out.append(row(day.date, ["X" if c in present else "-" for c in codes]))
+        out.append(row("Count", [str(counts[c]) for c in codes]))
+
+        status_counts: Dict[str, int] = {}
+        for day in days:
+            if day.status != DAY_RANKED:
+                status_counts[day.status] = status_counts.get(day.status, 0) + 1
+
+        hw = max(len(h) for h in headers)
+        cw = max(len(c) for c in codes)
+        out.append("")
+        for code, header in zip(codes, headers):
+            code_col = f"{code:<{cw}}  " if header != code else ""
+            out.append(f"  {header:<{hw}}  {code_col}{counts[code]:>3}  {self._trim(options[code])}")
+        where = meal.lower() if meal else "day"
+        notes = {
+            DAY_NO_MATCH: "no match" if match_expr else f"no {nutrient}",
+            DAY_NO_ITEMS: f"no {where} logged",
+            DAY_NOT_LOGGED: "not logged",
+        }
+        extra = [f"{notes[s]} {status_counts[s]}"
+                 for s in (DAY_NO_MATCH, DAY_NO_ITEMS, DAY_NOT_LOGGED) if status_counts.get(s)]
+        if extra:
+            out.append(f"  Days with no item: {', '.join(extra)}")
+        return out
+
     @staticmethod
     def _trim(text: str) -> str:
         text = str(text)
@@ -389,16 +477,19 @@ class TopCommand(Command):
             return
 
         mode = by_mode or "item"
-        item_id = (f"top:{nutrient}:{meal or 'all'}:{mode}:{limit}:"
+        n_key = "all" if limit is None else limit
+        item_id = (f"top:{nutrient}:{meal or 'all'}:{mode}:{n_key}:"
                    f"{(match_expr or '').lower()}:{range_key}")
 
-        parts = [f"Top {limit} {nutrient}"]
+        parts = [f"Top {limit} {nutrient}" if limit is not None else f"{nutrient}"]
         if meal:
             parts.append(meal.lower())
         if by_mode == "day":
             parts.append("by day")
         elif by_mode == "section":
             parts.append("by section")
+        elif by_mode == "grid":
+            parts.append("rotation grid")
         if match_expr:
             parts.append(f"match '{match_expr}'")
         label = f"{', '.join(parts)} ({start_date} to {end_date})"
@@ -408,3 +499,20 @@ class TopCommand(Command):
             print(f"✓ Staged: {label}\n")
         else:
             print(f"✓ Replaced staged item: {label}\n")
+
+
+def _natural_key(code: str):
+    """Sort key so MT.5 < MT.20 < MT.20B."""
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", code.upper())]
+
+
+def _grid_headers(codes: List[str]) -> List[str]:
+    """
+    Column headers for the rotation grid: when every code shares the same
+    section prefix (e.g. 'MT.'), drop it (MT.20B -> 20B); otherwise use
+    the full code.
+    """
+    prefixes = {c.split(".", 1)[0] for c in codes if "." in c}
+    if len(prefixes) == 1 and all("." in c for c in codes):
+        return [c.split(".", 1)[1] or c for c in codes]
+    return list(codes)
