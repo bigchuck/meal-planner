@@ -7,7 +7,6 @@ and promoting candidates to pending.
 """
 import shlex
 import copy
-import string
 from typing import List, Dict, Any, Optional, Tuple
 import re
 from datetime import datetime, date, timedelta
@@ -15,6 +14,7 @@ from datetime import datetime, date, timedelta
 from .base import Command, register_command
 from meal_planner.reports.report_builder import ReportBuilder
 from meal_planner.utils.time_utils import categorize_time, normalize_meal_name, MEAL_NAMES
+from meal_planner.utils.search import CodeMatcher
 from meal_planner.parsers import CodeParser, eval_multiplier_expression, expand_aliases
 
 @register_command
@@ -416,6 +416,7 @@ Subcommands:
         
         # Search through log entries
         builder = ReportBuilder(self.ctx.master, self.ctx.report_columns)
+        code_matcher = CodeMatcher(self.ctx.master, code_filter) if code_filter else None
         found_meals = []
 
         for _, row in log_df.iterrows():
@@ -443,8 +444,9 @@ Subcommands:
                 # Extract items for this meal (in order)
                 meal_items = self._extract_meal_items_in_order(items, m_name)
 
-                if code_filter:
-                    if not self._meal_matches_code_filter(meal_items, code_filter):
+                if code_matcher:
+                    meal_codes = [item['code'] for item in meal_items if 'code' in item]
+                    if not code_matcher.matches_any(meal_codes):
                         continue  # Skip meals that don't match code filter
 
                 if content_filters:
@@ -2034,58 +2036,6 @@ Subcommands:
         
         return sorted(indices)
     
-    def _code_term_matches(self, code: str, term: str) -> bool:
-        """
-        Check whether one meal code matches one --codes filter term.
-
-        - A term containing '*' or '?' is a glob pattern against the whole
-          code (fnmatch), e.g. 'mt.*', 'mt.1?'.
-        - A term containing '.' is a code prefix, e.g. 'mt.' matches 'MT.10'.
-        - Any other term matches as a code prefix OR as find-style text
-          against the item's code/section/option (punctuation ignored),
-          e.g. 'chicken', '"green beans"'.
-
-        Args:
-            code: Uppercase food code (e.g. 'MT.10')
-            term: Filter term
-
-        Returns:
-            True if code matches term
-        """
-        term_upper = term.upper()
-        if '*' in term_upper or '?' in term_upper:
-            import fnmatch
-            return fnmatch.fnmatch(code, term_upper)
-        if code.startswith(term_upper):
-            return True
-        if '.' in term:
-            return False
-        term_norm = term.lower().translate(str.maketrans("", "", string.punctuation))
-        if not term_norm:
-            return False
-        return term_norm in self._item_search_text(code)
-
-    def _item_search_text(self, code: str) -> str:
-        """
-        Normalized code/section/option text for a master item, matching what
-        `find` searches. Cached per code; unknown codes give ''.
-        """
-        cache = getattr(self, "_search_text_cache", None)
-        if cache is None:
-            cache = self._search_text_cache = {}
-        if code not in cache:
-            row = self.ctx.master.lookup_code(code)
-            if row is None:
-                cache[code] = ""
-            else:
-                cols = self.ctx.master.cols
-                raw = " ".join(
-                    str(row.get(c, "") or "")
-                    for c in (cols.code, cols.section, cols.option) if c
-                )
-                cache[code] = raw.lower().translate(str.maketrans("", "", string.punctuation))
-        return cache[code]
-
     def _meal_matches_content_filters(self, meal_items: List[Dict], content_filters: Dict[str, str]) -> bool:
         """
         Check --recipe / --pair / --best-with / --avoid / --profile filters.
@@ -2115,54 +2065,6 @@ Subcommands:
                 return False
         return True
 
-    def _meal_matches_code_filter(self, meal_items: List[Dict], code_filter: str) -> bool:
-        """
-        Check if meal's codes match the boolean code filter.
-
-        Args:
-            meal_items: List of item dicts with 'code' field
-            code_filter: Boolean expression (e.g., "bf.1 and bv.4", "mt.10 or mt.11",
-                         "mt.* or fr.2?")
-
-        Returns:
-            True if meal matches filter, False otherwise
-        """
-        from meal_planner.utils.search import parse_search_query
-
-        # Get meal's codes (uppercase, ignore multipliers for matching)
-        meal_codes = {item['code'].upper() for item in meal_items if 'code' in item}
-
-        # Parse the code filter into clauses
-        try:
-            clauses = parse_search_query(code_filter)
-        except Exception:
-            # If parsing fails, treat as simple code check
-            simple_code = code_filter.strip()
-            return any(self._code_term_matches(code, simple_code) for code in meal_codes)
-
-        if not clauses:
-            return True  # Empty filter matches all
-
-        # Check if any clause matches (OR between clauses)
-        for clause in clauses:
-            # All positive terms must be present (AND within clause)
-            all_pos_match = all(
-                any(self._code_term_matches(code, term) for code in meal_codes)
-                for term in clause['pos']
-            )
-
-            if all_pos_match:
-                # No negative terms can be present (NOT)
-                no_neg_match = not any(
-                    any(self._code_term_matches(code, term) for code in meal_codes)
-                    for term in clause['neg']
-                    )
-
-                if no_neg_match:
-                    return True
-
-        return False
-    
     def _stage_workspace_report(self, report, ws_id: str, candidate: dict) -> None:
         """
         Stage workspace meal report to buffer.

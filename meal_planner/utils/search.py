@@ -412,3 +412,93 @@ def hybrid_search(df: pd.DataFrame, query: str) -> pd.DataFrame:
         overall_mask |= clause_mask
     
     return df[overall_mask].copy()
+
+class CodeMatcher:
+    """
+    Evaluate a find-style boolean expression against food codes.
+
+    Shared by `plan search --codes` (meal level: does any item in the meal
+    satisfy the expression?) and `top --match` (item level: does this one
+    item satisfy it?).
+
+    Term rules:
+    - A term containing '*' or '?' is a glob against the whole code
+      (fnmatch), e.g. 'mt.*', 'mt.1?'.
+    - A term containing '.' is a code prefix, e.g. 'mt.' matches 'MT.10'.
+    - Any other term matches as a code prefix OR as find-style text against
+      the item's code/section/option (punctuation ignored), e.g. 'chicken',
+      '"green beans"', 'bfast'.
+
+    Terms combine with and/or/not and parentheses, as in `find`.
+    """
+
+    _PUNCT = str.maketrans("", "", string.punctuation)
+
+    def __init__(self, master, expression: str):
+        """
+        Args:
+            master:     MasterLoader (used to look up item text by code)
+            expression: Boolean filter expression, e.g. "mt. bfast",
+                        "bf.1 and bv.4", "egg or granola", "mt.* not bacon"
+        """
+        self.master = master
+        self.expression = expression
+        self._text_cache: Dict[str, str] = {}
+        try:
+            self._clauses = parse_search_query(expression)
+        except Exception:
+            # Unparseable: treat the whole expression as one term
+            simple = expression.strip()
+            self._clauses = [{"pos": [simple], "neg": []}] if simple else []
+
+    def term_matches(self, code: str, term: str) -> bool:
+        """True if one code satisfies one term (see class docstring)."""
+        code = code.upper()
+        term_upper = term.upper()
+        if '*' in term_upper or '?' in term_upper:
+            import fnmatch
+            return fnmatch.fnmatch(code, term_upper)
+        if code.startswith(term_upper):
+            return True
+        if '.' in term:
+            return False
+        term_norm = term.lower().translate(self._PUNCT)
+        if not term_norm:
+            return False
+        return term_norm in self._search_text(code)
+
+    def matches_any(self, codes) -> bool:
+        """
+        Meal-level match: True if the set of codes satisfies the expression.
+
+        Each positive term must be matched by some code (not necessarily the
+        same one); no code may match a negative term. Clauses are OR-ed.
+        An empty expression matches everything.
+        """
+        codes = {str(c).upper() for c in codes}
+        if not self._clauses:
+            return True
+        for clause in self._clauses:
+            if all(any(self.term_matches(c, t) for c in codes) for t in clause["pos"]) and \
+               not any(any(self.term_matches(c, t) for c in codes) for t in clause["neg"]):
+                return True
+        return False
+
+    def matches(self, code: str) -> bool:
+        """Item-level match: True if this single code satisfies the expression."""
+        return self.matches_any([code])
+
+    def _search_text(self, code: str) -> str:
+        """Normalized code/section/option text for a master item ('' if unknown)."""
+        if code not in self._text_cache:
+            row = self.master.lookup_code(code)
+            if row is None:
+                self._text_cache[code] = ""
+            else:
+                cols = self.master.cols
+                raw = " ".join(
+                    str(row.get(c, "") or "")
+                    for c in (cols.code, cols.section, cols.option) if c
+                )
+                self._text_cache[code] = raw.lower().translate(self._PUNCT)
+        return self._text_cache[code]

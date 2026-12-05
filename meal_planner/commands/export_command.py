@@ -13,7 +13,8 @@ Modes:
                     for dates where the meal was absent.
   export --top <nutrient> [N]
                     One row per day per top-N contributing food item
-                    (long format), optionally limited with --meal NAME.
+                    (long format), optionally limited with --meal NAME
+                    and/or --match EXPR (find-style item filter).
 
 Date range arguments mirror the chart command:
   export --daily                        last 90 days
@@ -33,6 +34,7 @@ from meal_planner.utils.time_utils import MEAL_NAMES
 from meal_planner.reports.contributors import (
     NUTRIENT_KEYS, resolve_nutrient, resolve_meal, day_contributions,
 )
+from meal_planner.utils.search import CodeMatcher
 from config import CHART_OUTPUT_FILE  # output directory matches chart command
 
 
@@ -98,11 +100,17 @@ class ExportCommand(Command):
         "  export --daily 2025-01-01 2025-03-31    Explicit date range\n"
         "  export --top carbs 5                    Top 5 carb contributors per day\n"
         "  export --top prot_g 3 --meal lunch      Top 3 protein items per day, lunch only\n"
+        "  export --top prot 1 --meal breakfast --match \"mt. bfast\"\n"
+        "                                          Top breakfast meat per day\n"
         "\n"
-        "--top writes export_top_<nutrient>[_<meal>].csv, one row per day per\n"
+        "--top writes export_top_<nutrient>[_<meal>][_<match>].csv, one row per day per\n"
         "ranked item: date, rank, code, option, section, amount, servings,\n"
         "pct_of_day, day_total. Days with no log entry are omitted. N defaults\n"
         "to 5. Nutrient: " + ", ".join(NUTRIENT_KEYS) + " (or carbs, protein, ...).\n"
+        "--match EXPR ranks only items matching a find-style expression (as in\n"
+        "'top --match'); days with no match are omitted. day_total and\n"
+        "pct_of_day still cover the whole day (or meal), so they show the\n"
+        "matched items' share.\n"
         "\n"
         "All values are recomputed via the same code path as report/chart, not\n"
         "the pre-summed log columns. Files are written next to the chart output."
@@ -136,6 +144,7 @@ class ExportCommand(Command):
         top_nutrient = None
         top_n = 5
         top_meal = None
+        top_match = None
         history_days = None
         date_tokens = []
 
@@ -167,6 +176,12 @@ class ExportCommand(Command):
                     print(f"Error: Invalid meal name '{tokens[i + 1]}'. Valid: {', '.join(MEAL_NAMES)}")
                     return
                 i += 1
+            elif token.lower() == "--match":
+                if i + 1 >= len(tokens) or not tokens[i + 1].strip():
+                    print('Error: --match requires an expression, e.g. --match "mt. bfast"')
+                    return
+                top_match = tokens[i + 1].strip()
+                i += 1
             elif token.lower() == "--history":
                 if i + 1 < len(tokens):
                     try:
@@ -183,11 +198,15 @@ class ExportCommand(Command):
             i += 1
 
         if not do_daily and not do_meals and top_nutrient is None:
-            print("\nUsage: export --daily|--meals|--top <nutrient> [N] [--meal NAME] [--history N] [start] [end]\n")
+            print("\nUsage: export --daily|--meals|--top <nutrient> [N] [--meal NAME] [--match EXPR] [--history N] [start] [end]\n")
             return
 
         if top_meal is not None and top_nutrient is None:
             print("Error: --meal only applies to --top (use --meals for per-meal totals)")
+            return
+
+        if top_match is not None and top_nutrient is None:
+            print("Error: --match only applies to --top")
             return
 
         if history_days is not None and date_tokens:
@@ -231,7 +250,7 @@ class ExportCommand(Command):
 
         if top_nutrient is not None:
             self._export_top(log_df, builder, date_col, codes_col,
-                             top_nutrient, top_n, top_meal)
+                             top_nutrient, top_n, top_meal, top_match)
 
         print()
 
@@ -239,13 +258,16 @@ class ExportCommand(Command):
     # Top-contributor export
     # ------------------------------------------------------------------
 
-    def _export_top(self, log_df, builder, date_col, codes_col, nutrient, top_n, meal):
+    def _export_top(self, log_df, builder, date_col, codes_col, nutrient, top_n, meal,
+                    match_expr=None):
         """
-        Write export_top_<nutrient>[_<meal>].csv in long format.
+        Write export_top_<nutrient>[_<meal>][_<match>].csv in long format.
 
         For each logged date, items are ranked by their contribution to the
         nutrient (via the shared contributors helper, same values as `top`)
-        and the top N are written one row each.
+        and the top N are written one row each. With match_expr, only items
+        matching it are ranked; day_total/pct_of_day still cover every item
+        in the day (or meal), so they show the matched items' share.
         """
         import pandas as pd
 
@@ -253,6 +275,7 @@ class ExportCommand(Command):
                    "servings", "pct_of_day", "day_total"]
         records = []
         days_written = 0
+        matcher = CodeMatcher(self.ctx.master, match_expr) if match_expr else None
 
         for _, row in log_df.sort_values(date_col).iterrows():
             entry_date = str(row[date_col])
@@ -261,8 +284,14 @@ class ExportCommand(Command):
             )
             if not day_items:
                 continue
+            candidates = list(day_items.values())
+            if matcher is not None:
+                candidates = [c for c in candidates
+                              if c.servings > 0 and matcher.matches(c.code)]
+                if not candidates:
+                    continue
             days_written += 1
-            ranked = sorted(day_items.values(), key=lambda c: c.amount, reverse=True)
+            ranked = sorted(candidates, key=lambda c: c.amount, reverse=True)
             for rank, item in enumerate(ranked[:top_n], 1):
                 pct = round(item.amount / day_total * 100, 1) if day_total > 0 else ""
                 records.append({
@@ -278,12 +307,16 @@ class ExportCommand(Command):
                 })
 
         suffix = f"_{_meal_filename(meal)}" if meal else ""
+        if match_expr:
+            slug = re.sub(r"[^a-z0-9]+", "_", match_expr.lower()).strip("_")[:40]
+            suffix += f"_{slug or 'match'}"
         filename = f"export_top_{nutrient}{suffix}.csv"
         pd.DataFrame(records, columns=columns).to_csv(
             CHART_OUTPUT_FILE.parent / filename, index=False
         )
         print(f"  {filename}  {len(records)} rows "
-              f"(top {top_n} per day over {days_written} logged days)")
+              f"(top {top_n} per day over {days_written} "
+              f"{'matching' if match_expr else 'logged'} days)")
 
     # ------------------------------------------------------------------
     # Daily export

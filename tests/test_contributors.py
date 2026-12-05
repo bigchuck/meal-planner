@@ -8,8 +8,10 @@ import pandas as pd
 from meal_planner.reports.report_builder import ReportBuilder
 from meal_planner.reports.contributors import (
     resolve_nutrient, resolve_meal, day_contributions,
-    period_contributions, group_by_section,
+    period_contributions, group_by_section, daily_rankings,
+    DAY_RANKED, DAY_NO_MATCH, DAY_NO_ITEMS, DAY_NOT_LOGGED,
 )
+from meal_planner.utils.search import CodeMatcher
 
 
 class FakeMaster:
@@ -25,6 +27,8 @@ class FakeMaster:
         "FR.1": {"code": "FR.1", "option": "Apple", "section": "Fruit", "cal": 80, "carbs_g": 15},
         "FR.2": {"code": "FR.2", "option": "Pear", "section": "Fruit", "cal": 90, "carbs_g": 10},
         "MT.1": {"code": "MT.1", "option": "Chicken", "section": "Meat", "cal": 200, "prot_g": 30},
+        "MT.20": {"code": "MT.20", "option": "Turkey sausage, bfast", "section": "Meat", "cal": 150, "prot_g": 18},
+        "EG.1": {"code": "EG.1", "option": "Egg, large", "section": "Eggs", "cal": 70, "prot_g": 6},
     }
 
     def lookup_code(self, code):
@@ -98,3 +102,46 @@ def test_group_by_section():
     assert [(g.section, g.amount, g.code) for g in groups] == [
         ("Fruit", 25, "2 items"), ("Bread", 20, "1 item"),
     ]
+
+
+def test_period_contributions_item_filter():
+    log_df = pd.DataFrame({"date": ["d1"], "codes": ["MT.1, MT.20, EG.1 x2"]})
+    matcher = CodeMatcher(FakeMaster(), "mt. bfast")
+    ranked, total, logged = period_contributions(
+        _builder(), log_df, "date", "codes", "prot_g", item_filter=matcher.matches
+    )
+    assert [c.code for c in ranked] == ["MT.20"]
+    assert total == 18
+    assert logged == 1
+
+
+def test_daily_rankings_statuses_and_order():
+    log_df = pd.DataFrame({
+        "date": ["2025-01-01", "2025-01-02", "2025-01-04"],
+        "codes": [
+            "@08:00 (BREAKFAST), EG.1 x2, MT.20, @12:00 (LUNCH), MT.1",
+            "@08:00 (BREAKFAST), EG.1 x2",
+            "@12:00 (LUNCH), MT.1",
+        ],
+    })
+    matcher = CodeMatcher(FakeMaster(), "mt. bfast")
+    days = daily_rankings(
+        _builder(), log_df, "date", "codes", "prot_g",
+        "2025-01-01", "2025-01-04", meal="BREAKFAST", item_filter=matcher.matches,
+    )
+    assert [(d.date, d.status) for d in days] == [
+        ("2025-01-01", DAY_RANKED),
+        ("2025-01-02", DAY_NO_MATCH),
+        ("2025-01-03", DAY_NOT_LOGGED),
+        ("2025-01-04", DAY_NO_ITEMS),
+    ]
+    assert [c.code for c in days[0].items] == ["MT.20"]
+
+
+def test_daily_rankings_unfiltered_sorts_and_skips_zero():
+    log_df = pd.DataFrame({"date": ["2025-01-01"], "codes": ["BR.1, EG.1 x4, MT.20"]})
+    days = daily_rankings(
+        _builder(), log_df, "date", "codes", "prot_g", "2025-01-01", "2025-01-01",
+    )
+    # BR.1 has no protein, so it is not ranked without a filter
+    assert [(c.code, c.amount) for c in days[0].items] == [("EG.1", 24), ("MT.20", 18)]

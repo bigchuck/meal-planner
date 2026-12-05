@@ -6,7 +6,8 @@ Shared by the `top` command (period totals per item) and `export --top`
 report/chart/export compute for the same log entries.
 """
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from datetime import date as date_type, timedelta
+from typing import Callable, Dict, List, Optional, Tuple
 
 from meal_planner.parsers.code_parser import CodeParser
 from meal_planner.reports.report_builder import ReportBuilder
@@ -65,6 +66,7 @@ def day_contributions(
     nutrient: str,
     meal: Optional[str] = None,
     entry_date: str = "",
+    item_filter: Optional[Callable[[str], bool]] = None,
 ) -> Tuple[Dict[str, ItemContribution], float]:
     """
     Per-item contributions for one log entry.
@@ -75,6 +77,8 @@ def day_contributions(
         nutrient:   Canonical nutrient key (see NUTRIENT_KEYS)
         meal:       Optional canonical meal name; only items in that meal count
         entry_date: Date string recorded in each contribution's `days`
+        item_filter: Optional predicate on the food code; items for which it
+                     returns False are not counted (e.g. CodeMatcher.matches)
 
     Returns:
         ({code: ItemContribution}, total) where total is the nutrient total
@@ -93,6 +97,8 @@ def day_contributions(
 
     for idx, row in enumerate(report.rows):
         if meal and row_meals[idx] != meal:
+            continue
+        if item_filter is not None and not item_filter(row.code):
             continue
         value = float(row.totals.to_dict().get(nutrient, 0.0) or 0.0)
         entry = contributions.get(row.code)
@@ -117,9 +123,13 @@ def period_contributions(
     codes_col: str,
     nutrient: str,
     meal: Optional[str] = None,
+    item_filter: Optional[Callable[[str], bool]] = None,
 ) -> Tuple[List[ItemContribution], float, int]:
     """
     Sum per-item contributions across every log row in log_df.
+
+    item_filter (optional) restricts which food codes are counted; see
+    day_contributions.
 
     Returns:
         (items sorted by amount descending, period total, logged day count)
@@ -131,7 +141,8 @@ def period_contributions(
     for _, row in log_df.iterrows():
         entry_date = str(row[date_col])
         day_items, day_total = day_contributions(
-            builder, str(row.get(codes_col, "")), nutrient, meal, entry_date
+            builder, str(row.get(codes_col, "")), nutrient, meal, entry_date,
+            item_filter,
         )
         if not day_items:
             continue
@@ -166,3 +177,86 @@ def group_by_section(items: List[ItemContribution]) -> List[ItemContribution]:
     for key, g in groups.items():
         g.code = f"{counts[key]} item" + ("" if counts[key] == 1 else "s")
     return sorted(groups.values(), key=lambda c: c.amount, reverse=True)
+
+
+# Day status values for DayRanking.status
+DAY_RANKED = "ranked"          # at least one item ranked
+DAY_NO_MATCH = "no_match"      # meal/day had items, but none passed the filter
+DAY_NO_ITEMS = "no_items"      # day logged, but nothing in the requested meal
+DAY_NOT_LOGGED = "not_logged"  # no log entry for the date
+
+
+@dataclass
+class DayRanking:
+    """One calendar day's top contributors (for `top --by day`)."""
+    date: str
+    status: str
+    items: List[ItemContribution] = field(default_factory=list)  # desc by amount
+
+
+def daily_rankings(
+    builder: ReportBuilder,
+    log_df,
+    date_col: str,
+    codes_col: str,
+    nutrient: str,
+    start_date: str,
+    end_date: str,
+    meal: Optional[str] = None,
+    item_filter: Optional[Callable[[str], bool]] = None,
+) -> List[DayRanking]:
+    """
+    Rank items per calendar day, one DayRanking for every date in
+    [start_date, end_date] (inclusive), including days with no log entry.
+
+    Items only subtracted (no positive serving that day) are not ranked.
+    Without item_filter, items contributing nothing to the nutrient are not
+    ranked either (so coffee doesn't fill a protein top-3); with a filter,
+    every matching item is ranked since the caller asked for it explicitly.
+
+    Returns:
+        DayRankings in ascending date order.
+    """
+    by_date: Dict[str, Dict[str, ItemContribution]] = {}
+    for _, row in log_df.iterrows():
+        entry_date = str(row[date_col])[:10]
+        day_items, _ = day_contributions(
+            builder, str(row.get(codes_col, "")), nutrient, meal, entry_date
+        )
+        merged = by_date.setdefault(entry_date, {})
+        for code, item in day_items.items():
+            agg = merged.get(code)
+            if agg is None:
+                merged[code] = item
+            else:
+                agg.amount += item.amount
+                agg.servings += item.servings
+                agg.days |= item.days
+
+    start = date_type.fromisoformat(start_date)
+    end = date_type.fromisoformat(end_date)
+    result: List[DayRanking] = []
+    day = start
+    while day <= end:
+        key = day.isoformat()
+        day += timedelta(days=1)
+        if key not in by_date:
+            result.append(DayRanking(key, DAY_NOT_LOGGED))
+            continue
+        present = [i for i in by_date[key].values() if i.servings > 0]
+        if not present:
+            result.append(DayRanking(key, DAY_NO_ITEMS))
+            continue
+        if item_filter is not None:
+            ranked = [i for i in present if item_filter(i.code)]
+            if not ranked:
+                result.append(DayRanking(key, DAY_NO_MATCH))
+                continue
+        else:
+            ranked = [i for i in present if i.amount > 0]
+            if not ranked:
+                result.append(DayRanking(key, DAY_NO_MATCH))
+                continue
+        ranked.sort(key=lambda c: c.amount, reverse=True)
+        result.append(DayRanking(key, DAY_RANKED, ranked))
+    return result
