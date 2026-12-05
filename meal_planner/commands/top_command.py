@@ -427,7 +427,7 @@ class TopCommand(Command):
         out.append(row("Date", headers))
         for day in days:
             present = eaten.get(day.date, set())
-            out.append(row(day.date, ["X" if c in present else "-" for c in codes]))
+            out.append(row(day.date, ["X" if c in present else "." for c in codes]))
         out.append(row("Count", [str(counts[c]) for c in codes]))
 
         status_counts: Dict[str, int] = {}
