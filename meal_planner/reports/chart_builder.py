@@ -26,7 +26,7 @@ class ChartBuilder:
     - Moving average (dashed line)
     - Gaps in data (line breaks)
     - Single-day values (marked with +/x)
-    - Low-confidence days (open amber markers)
+    - Low-confidence days (open amber markers, or optionally hidden)
     """
     
     def __init__(self, output_file: Path = Path("meal_plan_trend.jpg")):
@@ -41,7 +41,8 @@ class ChartBuilder:
     def build_from_dataframe(self, df: pd.DataFrame, window: int = 7,
                             title: Optional[str] = None,
                             mode: str = "macro", dots=False,
-                            low_confidence_periods: Optional[List[Dict[str, Any]]] = None) -> None:
+                            low_confidence_periods: Optional[List[Dict[str, Any]]] = None,
+                            hide_low_confidence: bool = False) -> None:
         """
         Build chart from DataFrame with date and nutrient columns.
         
@@ -51,6 +52,8 @@ class ChartBuilder:
             title: Chart title (optional)
             low_confidence_periods: List of {'start': date, 'end': date} ranges
                 whose daily values are marked with open amber markers
+            hide_low_confidence: Leave those days out of the chart (as gaps)
+                and out of the moving average instead of marking them
         """
         if df.empty:
             print("(no data to chart)")
@@ -66,11 +69,18 @@ class ChartBuilder:
         # Create continuous calendar index
         full_df = self._create_continuous_calendar(df)
         
+        low_conf_mask = self._low_confidence_mask(full_df.index, low_confidence_periods)
+        excluded = low_conf_mask if hide_low_confidence else np.zeros(len(full_df), dtype=bool)
+        full_df = full_df.mask(pd.Series(excluded, index=full_df.index))
+        
+        if hide_low_confidence and full_df.isna().all(axis=None):
+            print("(no data to chart: every day in range is low confidence)")
+            return
+        
         # Calculate rolling averages
-        roll_df = full_df.rolling(window=window, min_periods=window).mean()
+        roll_df = self._rolling_average(full_df, window, excluded)
         
         # Create the chart
-        low_conf_mask = self._low_confidence_mask(full_df.index, low_confidence_periods)
         self._create_chart(full_df, roll_df, window, title, mode, dots, low_conf_mask)
         
         # Open in browser
@@ -118,6 +128,18 @@ class ChartBuilder:
         
         return df
     
+    def _rolling_average(self, df: pd.DataFrame, window: int,
+                         excluded: np.ndarray) -> pd.DataFrame:
+        """
+        Moving average over the calendar window.
+
+        Unlogged days blank the average for every window they touch. Deliberately
+        excluded days do not: those windows average whatever days remain.
+        """
+        accounted_for = df.notna() | excluded[:, None]
+        full_window = accounted_for.astype(float).rolling(window).sum() == window
+        return df.rolling(window=window, min_periods=1).mean().where(full_window)
+
     def _low_confidence_mask(self, index: pd.DatetimeIndex,
                              periods: Optional[List[Dict[str, Any]]]) -> np.ndarray:
         """Boolean array marking calendar dates inside any low-confidence period."""

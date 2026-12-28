@@ -14,7 +14,7 @@ class ChartCommand(Command):
     
     name = "chart"
     category = "Output"
-    help_text = "Generate trend chart (chart [window] [--history N] [start] [end] [--line] [--micros|--nutrients] [today])"
+    help_text = "Generate trend chart (chart [window] [--history N] [start] [end] [--line] [--micros|--nutrients] [--hide-lowconf] [today])"
     overview_help = (
         "chart  —  Generate a trend chart (moving average) as a JPG\n"
         "\n"
@@ -25,6 +25,7 @@ class ChartCommand(Command):
         "  today             Include today's pending day in the chart\n"
         "  --line            Line chart instead of the default dot display\n"
         "  --micros / --nutrients   Include micronutrient trends\n"
+        "  --hide-lowconf    Leave out low-confidence days (gaps; MA uses the remaining days)\n"
         "\n"
         "Examples: chart | chart 7 2025-01-01 2025-01-31 | chart --history 60 --line"
     )
@@ -48,6 +49,7 @@ class ChartCommand(Command):
                     chart --line
                     chart --micros
                     chart --nutrients
+                    chart --hide-lowconf
         """
         # Parse arguments
         tokens = args.strip().split() if args.strip() else []
@@ -59,6 +61,7 @@ class ChartCommand(Command):
         include_today = False
         include_micro = False
         include_dots = True  # dots is default; --line disables        
+        hide_low_conf = False
         
         # Extract tokens
         from datetime import timedelta
@@ -74,6 +77,8 @@ class ChartCommand(Command):
                 include_micro = True
             elif token.lower() in ("--line", "--lines"):
                 include_dots = False
+            elif token.lower() == "--hide-lowconf":
+                hide_low_conf = True
             elif token.lower() == "--history":
                 if i + 1 < len(tokens):
                     try:
@@ -159,14 +164,21 @@ class ChartCommand(Command):
         if include_today:
             title_parts.append("+ pending")
         
-        title = " - ".join(title_parts)
-        
         low_conf = self.ctx.user_prefs.get_low_confidence_periods() if self.ctx.user_prefs else []
+
+        if hide_low_conf:
+            if low_conf:
+                title_parts.append("low-confidence days hidden")
+            else:
+                print("Note: no low-confidence periods defined; --hide-lowconf has no effect")
+
+        title = " - ".join(title_parts)
 
         builder.build_from_dataframe(chart_df, window=window, title=title,
                                      mode="micro" if include_micro else "macro",
                                      dots=include_dots,
-                                     low_confidence_periods=low_conf)
+                                     low_confidence_periods=low_conf,
+                                     hide_low_confidence=hide_low_conf)
     
     def _build_today_dataframe(self):
         """Build DataFrame row from pending data."""
